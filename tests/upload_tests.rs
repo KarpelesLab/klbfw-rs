@@ -6,7 +6,7 @@ use std::io::Cursor;
 /// Generate test data of specified size
 fn generate_test_data(size: usize) -> Vec<u8> {
     let mut data = vec![0u8; size];
-    rand::fill(&mut data[..]);
+    oscall::rand::fill(&mut data).expect("system random generator");
     data
 }
 

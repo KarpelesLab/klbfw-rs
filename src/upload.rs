@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// Overall request timeout for uploads (1 hour).
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -670,13 +670,7 @@ impl UploadInfo {
         // e3b0c4... digest, so the empty case needs no special handling).
         let body_hash = hex(&sha256(&buffer));
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| RestError::Other(format!("system clock before unix epoch: {}", e)))?;
-        let timestamp = chrono::DateTime::from_timestamp(now.as_secs() as i64, 0)
-            .ok_or_else(|| RestError::Other("invalid system timestamp".to_string()))?
-            .format("%Y%m%dT%H%M%SZ")
-            .to_string();
+        let timestamp = crate::time::Time::now()?.amz_date();
         let date = &timestamp[..8];
 
         headers.insert("X-Amz-Content-Sha256".to_string(), body_hash.clone());

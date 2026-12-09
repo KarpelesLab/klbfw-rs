@@ -221,7 +221,7 @@ Based on the Go version (~/projects/rest):
 
 2. **Context**: Instead of Go's `context.Context`, this version uses `Client` which holds the client configuration and authentication.
 
-3. **Error Handling**: Uses Rust's `Result` type and `thiserror` for error handling, with conversions to standard error types.
+3. **Error Handling**: Uses Rust's `Result` type with a single `RestError` enum that implements `std::error::Error` and converts from the underlying error types.
 
 4. **Generics**: The Rust version uses generics for type-safe response parsing, similar to the Go version's generic `As` function.
 

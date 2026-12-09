@@ -1,12 +1,11 @@
 use crate::response::Response;
-use thiserror::Error;
+use std::fmt;
 
 /// Main error type for REST API operations
-#[derive(Debug, Error)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum RestError {
     /// Error returned by REST API endpoint
-    #[error("REST API error: {message}")]
     Api {
         message: String,
         code: Option<i32>,
@@ -15,55 +14,109 @@ pub enum RestError {
     },
 
     /// HTTP transport error
-    #[error("HTTP error {status}: {body}")]
     Http {
         status: u16,
         body: String,
-        #[source]
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
 
     /// Login required error
-    #[error("login required")]
     LoginRequired,
 
     /// Token renewal errors
-    #[error("no client_id provided for token renewal")]
     NoClientId,
 
-    #[error("no refresh token available and access token has expired")]
     NoRefreshToken,
 
     /// Request building error
-    #[error("failed to build request: {0}")]
     RequestBuild(String),
 
     /// JSON serialization/deserialization error
-    #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
+    Json(serde_json::Error),
 
     /// HTTP transport error (native only — the HTTP stack is not built on wasm)
     #[cfg(not(target_arch = "wasm32"))]
-    #[error("transport error: {0}")]
-    Transport(#[from] rsurl::Error),
+    Transport(rsurl::Error),
 
     /// Base64 decoding error (native only — used by the HTTP/API-key paths)
     #[cfg(not(target_arch = "wasm32"))]
-    #[error("Base64 decode error: {0}")]
-    Base64Decode(#[from] base64::DecodeError),
+    Base64Decode(base64::DecodeError),
 
     /// IO error
-    #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
 
     /// Spot-network transport error (feature `spot`) — the reply could not be
     /// carried over the Spot connection.
-    #[error("Spot transport error: {0}")]
     Spot(String),
 
     /// Other errors
-    #[error("{0}")]
     Other(String),
+}
+
+impl fmt::Display for RestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RestError::Api { message, .. } => write!(f, "REST API error: {message}"),
+            RestError::Http { status, body, .. } => write!(f, "HTTP error {status}: {body}"),
+            RestError::LoginRequired => f.write_str("login required"),
+            RestError::NoClientId => f.write_str("no client_id provided for token renewal"),
+            RestError::NoRefreshToken => {
+                f.write_str("no refresh token available and access token has expired")
+            }
+            RestError::RequestBuild(e) => write!(f, "failed to build request: {e}"),
+            RestError::Json(e) => write!(f, "JSON error: {e}"),
+            #[cfg(not(target_arch = "wasm32"))]
+            RestError::Transport(e) => write!(f, "transport error: {e}"),
+            #[cfg(not(target_arch = "wasm32"))]
+            RestError::Base64Decode(e) => write!(f, "Base64 decode error: {e}"),
+            RestError::Io(e) => write!(f, "IO error: {e}"),
+            RestError::Spot(e) => write!(f, "Spot transport error: {e}"),
+            RestError::Other(e) => f.write_str(e),
+        }
+    }
+}
+
+impl std::error::Error for RestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            RestError::Http { source, .. } => source
+                .as_deref()
+                .map(|e| e as &(dyn std::error::Error + 'static)),
+            RestError::Json(e) => Some(e),
+            #[cfg(not(target_arch = "wasm32"))]
+            RestError::Transport(e) => Some(e),
+            #[cfg(not(target_arch = "wasm32"))]
+            RestError::Base64Decode(e) => Some(e),
+            RestError::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<serde_json::Error> for RestError {
+    fn from(e: serde_json::Error) -> Self {
+        RestError::Json(e)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<rsurl::Error> for RestError {
+    fn from(e: rsurl::Error) -> Self {
+        RestError::Transport(e)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<base64::DecodeError> for RestError {
+    fn from(e: base64::DecodeError) -> Self {
+        RestError::Base64Decode(e)
+    }
+}
+
+impl From<std::io::Error> for RestError {
+    fn from(e: std::io::Error) -> Self {
+        RestError::Io(e)
+    }
 }
 
 impl RestError {
