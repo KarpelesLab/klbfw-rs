@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/KarpelesLab/klbfw-rs/compare/v0.1.8...v0.2.0) - 2026-12-09
+
+### Other
+
+- [**breaking**] drop chrono, thiserror and rand dependencies
+- *(upload)* replace quick-xml with a minimal UploadId scanner
+- *(apikey)* generate request nonces with oscall instead of uuid
+
 ## [0.1.8](https://github.com/KarpelesLab/klbfw-rs/compare/v0.1.7...v0.1.8) - 2026-10-18
 
 ### Other
