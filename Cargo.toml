@@ -44,8 +44,8 @@ chrono = { version = "0.4", features = ["serde"] }
 purecrypto = { version = "0.10", default-features = false, features = ["ec", "hash"] }
 # Standard/URL-safe base64 (purecrypto only offers standard padded base64)
 base64 = "0.23"
-# UUID for nonces
-uuid = { version = "1.0", features = ["v4"] }
+# OS randomness for request nonces (no libc; supports fullrust natively)
+oscall = "0.1.5"
 # IDNA host encoding + x-www-form-urlencoded query/signature encoding
 intl = { version = "0.6", default-features = false, features = ["idna", "full"] }
 form_urlencoded = "1"

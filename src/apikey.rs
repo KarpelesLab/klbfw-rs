@@ -3,7 +3,6 @@ use purecrypto::ec::Ed25519PrivateKey;
 use purecrypto::hash::sha256;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
-use uuid::Uuid;
 
 use crate::error::{RestError, Result};
 
@@ -122,7 +121,7 @@ impl ApiKey {
         params.insert("_time".to_string(), timestamp.to_string());
 
         // Add nonce
-        let nonce = Uuid::new_v4().to_string();
+        let nonce = random_uuid_v4()?;
         params.insert("_nonce".to_string(), nonce);
 
         // Generate and add signature
@@ -185,5 +184,43 @@ mod tests {
             .generate_signature("GET", "Test/Path", &params, b"body")
             .unwrap();
         assert_eq!(sig, sig2);
+    }
+}
+
+/// A random (version 4, RFC 9562) UUID in its hyphenated form, from the
+/// operating system's generator.
+fn random_uuid_v4() -> Result<String> {
+    let mut b = [0u8; 16];
+    oscall::rand::fill(&mut b)
+        .map_err(|e| RestError::Other(format!("system random generator: {e}")))?;
+    b[6] = (b[6] & 0x0f) | 0x40; // version 4
+    b[8] = (b[8] & 0x3f) | 0x80; // RFC 9562 variant
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    ))
+}
+
+#[cfg(test)]
+mod nonce_tests {
+    use super::random_uuid_v4;
+
+    #[test]
+    fn nonce_is_a_random_v4_uuid() {
+        let a = random_uuid_v4().unwrap();
+        assert_eq!(a.len(), 36);
+        let parts: Vec<&str> = a.split('-').collect();
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            [8, 4, 4, 4, 12]
+        );
+        assert!(parts[2].starts_with('4'));
+        assert!(matches!(parts[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b'));
+        assert_ne!(a, random_uuid_v4().unwrap());
     }
 }
