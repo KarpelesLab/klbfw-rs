@@ -78,17 +78,115 @@ pub struct UploadInfo {
     aws_tags: Arc<Mutex<Vec<String>>>,
 }
 
-/// Response structure for AWS multipart upload initialization
-#[derive(Debug, Deserialize)]
-struct UploadAwsResp {
-    #[serde(rename = "Bucket")]
-    #[allow(dead_code)]
-    bucket: String,
-    #[serde(rename = "Key")]
-    #[allow(dead_code)]
-    key: String,
-    #[serde(rename = "UploadId")]
-    upload_id: String,
+/// Extract the `UploadId` from an S3 `InitiateMultipartUploadResult` document.
+///
+/// A minimal forward-only XML scan: it tracks element depth, skips the prolog,
+/// comments, processing instructions and doctype, and returns as soon as the
+/// `UploadId` element directly under the root element is closed — the rest of
+/// the document is never read. Namespace prefixes are ignored when matching
+/// the name. Returns `None` if the element is missing, empty, contains child
+/// elements, uses an unknown entity, or the document is cut short.
+fn find_upload_id(xml: &str) -> Option<String> {
+    let mut rest = xml;
+    let mut depth = 0usize;
+    // Raw text of the UploadId element while we are inside it.
+    let mut capture: Option<String> = None;
+
+    loop {
+        let lt = rest.find('<')?;
+        if let Some(text) = capture.as_mut() {
+            text.push_str(&decode_xml_text(&rest[..lt])?);
+        }
+        rest = &rest[lt..];
+
+        if let Some(r) = rest.strip_prefix("<!--") {
+            rest = &r[r.find("-->")? + 3..];
+        } else if let Some(r) = rest.strip_prefix("<![CDATA[") {
+            let end = r.find("]]>")?;
+            if let Some(text) = capture.as_mut() {
+                text.push_str(&r[..end]);
+            }
+            rest = &r[end + 3..];
+        } else if rest.starts_with("<?") {
+            rest = &rest[rest.find("?>")? + 2..];
+        } else if rest.starts_with("<!") {
+            rest = &rest[rest.find('>')? + 1..];
+        } else if let Some(r) = rest.strip_prefix("</") {
+            rest = &r[r.find('>')? + 1..];
+            depth = depth.checked_sub(1)?;
+            if let Some(text) = capture.take() {
+                let id = text.trim();
+                return (!id.is_empty()).then(|| id.to_string());
+            }
+        } else {
+            // Start tag: find its end, skipping '>' inside quoted attribute values.
+            let mut quote = None;
+            let end = rest
+                .char_indices()
+                .skip(1)
+                .find_map(|(i, c)| match (quote, c) {
+                    (None, '"' | '\'') => {
+                        quote = Some(c);
+                        None
+                    }
+                    (Some(q), _) if c == q => {
+                        quote = None;
+                        None
+                    }
+                    (None, '>') => Some(i),
+                    _ => None,
+                })?;
+            let tag = &rest[1..end];
+            rest = &rest[end + 1..];
+            if capture.is_some() {
+                return None; // UploadId must not contain child elements
+            }
+            if tag.ends_with('/') {
+                continue; // self-closing: depth unchanged
+            }
+            depth += 1;
+            let name = tag
+                .split(|c: char| c.is_ascii_whitespace())
+                .next()
+                .unwrap_or("");
+            let local = name.rsplit(':').next().unwrap_or(name);
+            if depth == 2 && local == "UploadId" {
+                capture = Some(String::new());
+            }
+        }
+    }
+}
+
+/// Decode XML character data: the five predefined entities plus numeric
+/// character references. Returns `None` on an unknown or malformed entity.
+fn decode_xml_text(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let r = &rest[amp + 1..];
+        let semi = r.find(';')?;
+        let ent = &r[..semi];
+        let c = match ent {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => {
+                let code = if let Some(hex) = ent.strip_prefix("#x") {
+                    u32::from_str_radix(hex, 16).ok()?
+                } else {
+                    ent.strip_prefix('#')?.parse().ok()?
+                };
+                char::from_u32(code)?
+            }
+        };
+        out.push(c);
+        rest = &r[semi + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// Authorization response structure
@@ -520,10 +618,11 @@ impl UploadInfo {
         let response = self.aws_request("POST", "uploads=", Vec::new(), Some(headers))?;
 
         let body = response.text()?;
-        let aws_resp: UploadAwsResp = quick_xml::de::from_str(&body)
-            .map_err(|e| RestError::Other(format!("Failed to parse AWS response: {}", e)))?;
+        let upload_id = find_upload_id(&body).ok_or_else(|| {
+            RestError::Other("Failed to parse AWS response: no UploadId found".to_string())
+        })?;
 
-        self.aws_upload_id = Some(aws_resp.upload_id);
+        self.aws_upload_id = Some(upload_id);
         Ok(())
     }
 
@@ -702,12 +801,45 @@ mod tests {
    <Key>example-object</Key>
    <UploadId>VXBsb2FkIElEIGZvciA2aWWpbmcncyBteS1tb3ZpZS5tMnRzIHVwbG9hZA</UploadId>
 </InitiateMultipartUploadResult>"#;
-        let resp: UploadAwsResp = quick_xml::de::from_str(body).unwrap();
-        assert_eq!(resp.bucket, "example-bucket");
-        assert_eq!(resp.key, "example-object");
         assert_eq!(
-            resp.upload_id,
-            "VXBsb2FkIElEIGZvciA2aWWpbmcncyBteS1tb3ZpZS5tMnRzIHVwbG9hZA"
+            find_upload_id(body).as_deref(),
+            Some("VXBsb2FkIElEIGZvciA2aWWpbmcncyBteS1tb3ZpZS5tMnRzIHVwbG9hZA")
         );
+    }
+
+    #[test]
+    fn test_find_upload_id_edge_cases() {
+        // Entities, CDATA, comments, prefixes and quoted '>' in attributes.
+        assert_eq!(
+            find_upload_id(
+                "<?xml version=\"1.0\"?><!-- <UploadId>no</UploadId> -->\
+                 <s3:R a=\"x>y\"><s3:UploadId>a&amp;b&#x41;<![CDATA[<c>]]></s3:UploadId></s3:R>"
+            )
+            .as_deref(),
+            Some("a&bA<c>")
+        );
+        // A nested UploadId (not a direct child of the root) is ignored.
+        assert_eq!(
+            find_upload_id("<R><X><UploadId>no</UploadId></X><UploadId>yes</UploadId></R>")
+                .as_deref(),
+            Some("yes")
+        );
+        // Stops at the first match; trailing garbage is never read.
+        assert_eq!(
+            find_upload_id("<R><UploadId>id</UploadId><<<&bogus;").as_deref(),
+            Some("id")
+        );
+        // Self-closing siblings don't change depth.
+        assert_eq!(
+            find_upload_id("<R><Bucket/><UploadId>id</UploadId></R>").as_deref(),
+            Some("id")
+        );
+        assert_eq!(find_upload_id("<R><UploadId/></R>"), None);
+        assert_eq!(find_upload_id("<R><UploadId></UploadId></R>"), None);
+        assert_eq!(find_upload_id("<R><UploadId>a<b/></UploadId></R>"), None);
+        assert_eq!(find_upload_id("<R><UploadId>a&nope;</UploadId></R>"), None);
+        assert_eq!(find_upload_id("<R><UploadId>truncated"), None);
+        assert_eq!(find_upload_id("<UploadId>root</UploadId>"), None);
+        assert_eq!(find_upload_id(""), None);
     }
 }
