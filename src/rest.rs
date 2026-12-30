@@ -233,45 +233,22 @@ impl Client {
             None
         };
 
-        // Build the request.
-        let mut request = rsurl::Request::new(method, &full_url)?
-            .header("Sec-Rest-Http", "false")
-            .max_time(REST_TIMEOUT)
-            .connect_timeout(CONNECT_TIMEOUT);
-
-        // Apply user-supplied custom headers before the client-managed ones so
-        // that Authorization/Content-Type set below take precedence.
-        for (name, value) in &self.headers {
-            request = request.header(name, value);
-        }
-
-        if let Some(ref token) = current_token {
-            request = request.header("Authorization", &format!("Bearer {}", token.access_token));
-        }
-
-        if !body_bytes.is_empty() {
-            request = request
-                .header("Content-Type", "application/json")
-                .body(body_bytes);
-        }
-
-        // Execute request
-        let start = std::time::Instant::now();
-        let http_response = request.send()?;
-        let status = http_response.status;
-
-        // Get X-Request-Id header
-        let request_id = http_response.header("X-Request-Id").map(|s| s.to_string());
-
-        let body = http_response.body;
-
-        if self.config.debug() {
-            let duration = start.elapsed();
-            eprintln!(
-                "[rest] {} {} => {:?} (status: {})",
-                method, path, duration, status
-            );
-        }
+        let (content_type, body) = if body_bytes.is_empty() {
+            (None, body_bytes)
+        } else {
+            (Some("application/json"), body_bytes)
+        };
+        let raw = self.send(
+            method,
+            path,
+            &full_url,
+            current_token.as_ref().map(|t| t.access_token.as_str()),
+            content_type,
+            body,
+        )?;
+        let status = raw.status;
+        let request_id = raw.request_id;
+        let body = raw.body;
 
         // Parse response
         let mut response: Response = serde_json::from_slice(&body).map_err(|e| {
@@ -327,6 +304,56 @@ impl Client {
         Ok(response)
     }
 
+    /// Send one HTTP request with the client's custom headers, timeouts and
+    /// (optionally) a bearer token, returning the raw answer.
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        full_url: &str,
+        bearer: Option<&str>,
+        content_type: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<RawResponse> {
+        let mut request = rsurl::Request::new(method, full_url)?
+            .header("Sec-Rest-Http", "false")
+            .max_time(REST_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT);
+
+        // Apply user-supplied custom headers before the client-managed ones so
+        // that Authorization/Content-Type set below take precedence.
+        for (name, value) in &self.headers {
+            request = request.header(name, value);
+        }
+
+        if let Some(access_token) = bearer {
+            request = request.header("Authorization", &format!("Bearer {}", access_token));
+        }
+
+        if let Some(content_type) = content_type {
+            request = request.header("Content-Type", content_type).body(body);
+        }
+
+        let start = std::time::Instant::now();
+        let http_response = request.send()?;
+        let status = http_response.status;
+        let request_id = http_response.header("X-Request-Id").map(|s| s.to_string());
+
+        if self.config.debug() {
+            let duration = start.elapsed();
+            eprintln!(
+                "[rest] {} {} => {:?} (status: {})",
+                method, path, duration, status
+            );
+        }
+
+        Ok(RawResponse {
+            status,
+            request_id,
+            body: http_response.body,
+        })
+    }
+
     /// Renew an expired token, returning the renewed token.
     fn renew_token(&self, token: &Token) -> Result<Token> {
         if !token.has_client_id() {
@@ -336,23 +363,11 @@ impl Client {
             return Err(RestError::NoRefreshToken);
         }
 
-        // Create a context without token to avoid recursion, preserving any
-        // custom headers so they apply to the renewal request too.
-        let ctx = Client {
-            config: self.config.clone(),
-            token: Arc::new(Mutex::new(None)),
-            api_key: None,
-            headers: self.headers.clone(),
-            on_token_renewed: None,
-        };
-
-        let mut params = HashMap::new();
-        params.insert("grant_type", "refresh_token");
-        params.insert("client_id", &token.client_id);
-        params.insert("refresh_token", &token.refresh_token);
-        params.insert("noraw", "true");
-
-        let mut renewed: Token = ctx.apply("OAuth2:token", "POST", params)?;
+        let mut renewed = self.token_request(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", &token.client_id),
+            ("refresh_token", &token.refresh_token),
+        ])?;
 
         // The renewal response does not echo the client_id; carry it over so
         // the token remains renewable.
@@ -365,6 +380,82 @@ impl Client {
         }
 
         Ok(renewed)
+    }
+
+    /// POST a grant to the `OAuth2:token` endpoint and read the token back.
+    ///
+    /// The grant is sent as `application/x-www-form-urlencoded` (as the
+    /// JavaScript library does), without the client's token or API key — the
+    /// grant carries its own credentials, and sending an expired bearer token
+    /// along would only get in the way. Custom headers still apply.
+    fn token_request(&self, grant: &[(&str, &str)]) -> Result<Token> {
+        let url = format!("{}/_special/rest/OAuth2:token", self.config.base_url());
+        let body = form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(grant.iter().copied())
+            .append_pair("noraw", "true")
+            .finish()
+            .into_bytes();
+
+        let raw = self.send(
+            "POST",
+            "OAuth2:token",
+            &url,
+            None,
+            Some("application/x-www-form-urlencoded"),
+            body,
+        )?;
+        parse_token_response(raw)
+    }
+}
+
+/// The raw answer to an HTTP request.
+struct RawResponse {
+    status: u16,
+    request_id: Option<String>,
+    body: Vec<u8>,
+}
+
+/// Read the answer of the `OAuth2:token` endpoint, which comes in one of two
+/// shapes: the REST envelope (`{"result": ..., "data": {token}}`), used at
+/// least for errors, or the bare OAuth2 token object.
+///
+/// A JSON object with a `result` key is read as an envelope: an error or
+/// redirect becomes the usual [`RestError`], success yields the token under
+/// `data`. Anything else is read as the token itself.
+fn parse_token_response(raw: RawResponse) -> Result<Token> {
+    let RawResponse {
+        status,
+        request_id,
+        body,
+    } = raw;
+    let http_ok = (200..400).contains(&status);
+    let http_error = |source: Option<Box<dyn std::error::Error + Send + Sync>>| {
+        RestError::http(status, String::from_utf8_lossy(&body).to_string(), source)
+    };
+
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(e) if http_ok => return Err(RestError::Json(e)),
+        Err(e) => return Err(http_error(Some(Box::new(e)))),
+    };
+
+    if value.get("result").is_some() {
+        let mut response: Response = serde_json::from_value(value)?;
+        response.request_id = request_id;
+        return match response.result.as_str() {
+            "redirect" if response.exception.as_deref() == Some("Exception\\Login") => {
+                Err(RestError::LoginRequired)
+            }
+            "error" | "redirect" => Err(RestError::from_response(response)),
+            _ => response.apply(),
+        };
+    }
+
+    match serde_json::from_value(value) {
+        Ok(token) if http_ok => Ok(token),
+        Ok(_) => Err(http_error(None)),
+        Err(e) if http_ok => Err(RestError::Json(e)),
+        Err(e) => Err(http_error(Some(Box::new(e)))),
     }
 }
 
@@ -467,6 +558,164 @@ mod tests {
         let mut ctx = ctx;
         ctx.set_header("X-C", "c");
         assert_eq!(ctx.headers().len(), 4);
+    }
+
+    fn raw(status: u16, body: &str) -> RawResponse {
+        RawResponse {
+            status,
+            request_id: Some("req-1".to_string()),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    const BARE_TOKEN: &str = r#"{"access_token":"acc","refresh_token":"ref","token_type":"Bearer","expires_in":3600,"scope":"profile"}"#;
+
+    #[test]
+    fn test_parse_token_bare() {
+        let token = parse_token_response(raw(200, BARE_TOKEN)).unwrap();
+        assert_eq!(token.access_token, "acc");
+        assert_eq!(token.refresh_token, "ref");
+        assert_eq!(token.expires_in, 3600);
+    }
+
+    #[test]
+    fn test_parse_token_enveloped() {
+        let body = format!(r#"{{"result":"success","data":{BARE_TOKEN},"time":0.01}}"#);
+        let token = parse_token_response(raw(200, &body)).unwrap();
+        assert_eq!(token.access_token, "acc");
+        assert_eq!(token.refresh_token, "ref");
+    }
+
+    #[test]
+    fn test_parse_token_enveloped_error() {
+        let body =
+            r#"{"result":"error","error":"Invalid code","code":400,"token":"invalid_grant"}"#;
+        for status in [200, 400] {
+            match parse_token_response(raw(status, body)) {
+                Err(RestError::Api {
+                    message,
+                    code,
+                    request_id,
+                    ..
+                }) => {
+                    assert_eq!(message, "Invalid code");
+                    assert_eq!(code, Some(400));
+                    assert_eq!(request_id.as_deref(), Some("req-1"));
+                }
+                other => panic!("expected an API error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_token_login_redirect() {
+        let body = r#"{"result":"redirect","exception":"Exception\\Login"}"#;
+        assert!(matches!(
+            parse_token_response(raw(200, body)),
+            Err(RestError::LoginRequired)
+        ));
+    }
+
+    #[test]
+    fn test_parse_token_garbage() {
+        assert!(matches!(
+            parse_token_response(raw(200, "not json")),
+            Err(RestError::Json(_))
+        ));
+        assert!(matches!(
+            parse_token_response(raw(502, "<html>Bad gateway</html>")),
+            Err(RestError::Http { status: 502, .. })
+        ));
+        // A bare object that is not a token.
+        assert!(matches!(
+            parse_token_response(raw(200, r#"{"foo":1}"#)),
+            Err(RestError::Json(_))
+        ));
+    }
+
+    /// Serve the given answers, one per connection, on 127.0.0.1 and return
+    /// a client pointed at it plus a handle yielding the raw requests read.
+    fn mock_server(answers: Vec<String>) -> (Client, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for answer in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read the head, then Content-Length bytes of body.
+                loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    assert!(n > 0, "connection closed before the request was read");
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let length = text[..head_end]
+                            .lines()
+                            .find_map(|l| {
+                                let (name, value) = l.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= head_end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                requests.push(String::from_utf8_lossy(&buf).to_string());
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    answer.len(),
+                    answer
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+            requests
+        });
+        let config = Config::new("http".to_string(), addr.to_string());
+        (Client::with_config(config), handle)
+    }
+
+    #[test]
+    fn test_renewal_with_bare_token() {
+        let expired = r#"{"result":"error","error":"Token expired","token":"invalid_request_token","extra":"token_expired"}"#;
+        // Bare token without refresh_token: the old one must be kept.
+        let renewed = r#"{"access_token":"new","token_type":"Bearer","expires_in":60}"#;
+        let success = r#"{"result":"success","data":{"ok":true}}"#;
+        let (client, server) = mock_server(vec![
+            expired.to_string(),
+            renewed.to_string(),
+            success.to_string(),
+        ]);
+        let seen = Arc::new(Mutex::new(None));
+        let seen_cb = Arc::clone(&seen);
+        let client = client
+            .with_token(Token::new(
+                "old".to_string(),
+                "ref".to_string(),
+                "cid".to_string(),
+                3600,
+            ))
+            .on_token_renewed(move |t| *seen_cb.lock().unwrap() = Some(t.access_token.clone()));
+
+        let response = client.do_request("Some:thing", "GET", ()).unwrap();
+        assert_eq!(response.get("ok"), Some(&serde_json::Value::Bool(true)));
+
+        let token = client.token().unwrap();
+        assert_eq!(token.access_token, "new");
+        assert_eq!(token.refresh_token, "ref");
+        assert_eq!(token.client_id, "cid");
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("new"));
+
+        let requests = server.join().unwrap();
+        assert!(requests[0].contains("Authorization: Bearer old"));
+        assert!(requests[1]
+            .ends_with("grant_type=refresh_token&client_id=cid&refresh_token=ref&noraw=true"));
+        assert!(requests[2].contains("Authorization: Bearer new"));
     }
 
     #[test]
