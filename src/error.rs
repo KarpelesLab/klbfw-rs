@@ -49,6 +49,10 @@ pub enum RestError {
     /// carried over the Spot connection.
     Spot(String),
 
+    /// The operation was cancelled through its cancel token (see
+    /// `upload::UploadOptions::cancel_token`). Never retried.
+    Cancelled,
+
     /// Other errors
     Other(String),
 }
@@ -71,6 +75,7 @@ impl fmt::Display for RestError {
             RestError::Base64Decode(e) => write!(f, "Base64 decode error: {e}"),
             RestError::Io(e) => write!(f, "IO error: {e}"),
             RestError::Spot(e) => write!(f, "Spot transport error: {e}"),
+            RestError::Cancelled => f.write_str("operation cancelled"),
             RestError::Other(e) => f.write_str(e),
         }
     }
@@ -102,7 +107,10 @@ impl From<serde_json::Error> for RestError {
 #[cfg(not(target_arch = "wasm32"))]
 impl From<rsurl::Error> for RestError {
     fn from(e: rsurl::Error) -> Self {
-        RestError::Transport(e)
+        match e {
+            rsurl::Error::Cancelled => RestError::Cancelled,
+            e => RestError::Transport(e),
+        }
     }
 }
 
@@ -170,6 +178,11 @@ impl RestError {
                 ..
             }
         )
+    }
+
+    /// Check if this error is a cancellation ([`RestError::Cancelled`]).
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, RestError::Cancelled)
     }
 
     /// Get the HTTP status code if this is an API error
