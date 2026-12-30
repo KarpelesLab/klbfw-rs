@@ -112,7 +112,9 @@ pub use time::Time;
 #[cfg(not(target_arch = "wasm32"))]
 pub use token::Token;
 #[cfg(not(target_arch = "wasm32"))]
-pub use upload::{upload, UploadInfo, UploadProgressFn};
+pub use upload::{
+    upload, upload_with, UploadInfo, UploadMethod, UploadOptions, UploadProgress, UploadProgressFn,
+};
 
 // Re-export serde_json for convenience
 pub use serde_json::json;
