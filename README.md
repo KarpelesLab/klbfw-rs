@@ -20,11 +20,11 @@ This library provides a comprehensive client for interacting with RESTful API se
 - **Custom Time Type**: Handles API timestamps with microsecond precision
 - **Response Parsing**: Path-based value access in responses
 - **File Upload Support**:
-  - Direct PUT uploads for small files
-  - Multipart uploads for medium files
+  - Direct PUT uploads, streamed from the file (no whole-file buffering)
+  - Multipart uploads in server-sized blocks (`Blocksize`)
   - AWS S3 multipart uploads for large files (with automatic part size calculation)
-  - Progress tracking callbacks
-  - Parallel upload support
+  - Parts sent in parallel on worker threads, each retried up to 3 times
+  - Cancellation (`CancelToken`) and byte-level progress callbacks
 - **Pure-Rust stack**: HTTP via [`rsurl`](https://crates.io/crates/rsurl), Ed25519/SHA-256 via [`purecrypto`](https://crates.io/crates/purecrypto), and IDNA host encoding via [`intl`](https://crates.io/crates/intl) — no `reqwest`/`ed25519-dalek`/`openssl` dependencies
 
 ## Installation
@@ -194,10 +194,46 @@ let response = upload(
 )?;
 ```
 
-The library automatically chooses the best upload method:
-- **Direct PUT**: For files < 5GB with known size
-- **Multipart Upload**: For medium files when server provides blocksize
-- **AWS S3 Multipart**: For large files (>64MB) with automatic part size calculation
+The library chooses the upload method from the server's answer
+(`UploadInfo::method()` tells which one it picked):
+- **AWS S3 Multipart**: when the server offers S3 and the file is over 64 MiB
+  (or of unknown size), with automatic part size calculation. A failed or
+  cancelled S3 upload is aborted (`AbortMultipartUpload`).
+- **Multipart Upload**: when the server provides a `Blocksize` (a number or a
+  numeric string) and no S3 details.
+- **Direct PUT**: otherwise, and for S3 offers of 64 MiB or less; needs a
+  known size of at most 5 GiB.
+
+When both S3 and `Blocksize` are offered, S3 wins, as in the JavaScript
+library. Request bodies are streamed: a direct PUT reads the file as it is
+sent, and multipart parts are spooled to memory or an un-named temporary file
+(`part_memory_threshold`) and streamed from there. Up to `parallel_uploads`
+(default 3) parts are sent at once, and each part is tried up to 3 times
+(network errors and 408/429/5xx answers) with a growing pause.
+
+The `progress` callback of `upload()` receives **deltas** in bytes, as they
+are written to the socket (a negative delta takes back the bytes of a failed
+attempt before a retry). `upload_with()` takes `UploadOptions`, whose
+`on_progress` receives a **running total** (`UploadProgress { sent, total }`)
+and whose `cancel_token` stops the upload within about 100 ms with
+`RestError::Cancelled`:
+
+```rust
+use klbfw::upload::{upload_with, CancelToken, UploadOptions};
+
+let cancel = CancelToken::new(); // clone it into your Cancel button
+let response = upload_with(
+    &ctx,
+    "Files/Upload",
+    "POST",
+    HashMap::new(),
+    File::open("largefile.dat")?,
+    "application/octet-stream",
+    UploadOptions::new()
+        .cancel_token(cancel.clone())
+        .on_progress(|p| println!("{} / {:?} bytes", p.sent, p.total)),
+)?;
+```
 
 ## Implemented Features
 
@@ -223,11 +259,12 @@ Based on the Go version (~/projects/rest):
 - ✅ Error parsing and handling
 
 ### File Upload
-- ✅ Direct PUT upload for small files
+- ✅ Direct PUT upload, streamed
 - ✅ Multipart/chunked upload
-- ✅ AWS S3 multipart upload for large files
-- ✅ Progress tracking callbacks
-- ✅ Parallel upload support
+- ✅ AWS S3 multipart upload for large files (aborted on failure or cancel)
+- ✅ Progress tracking callbacks (bytes as they are sent)
+- ✅ Parallel part uploads with per-part retry
+- ✅ Cancellation
 - ✅ Automatic upload method selection
 
 ## Differences from Go Version
