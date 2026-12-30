@@ -97,6 +97,21 @@ let ctx = ctx.on_token_renewed(|token| {
 });
 ```
 
+To obtain a token from an OAuth2 authorization code (`authorization_code`
+grant), let the client exchange it; the token is installed on the client and
+returned so it can be persisted:
+
+```rust
+use klbfw::Client;
+
+let ctx = Client::new();
+let token = ctx.exchange_code("client_id", "code_from_redirect")?;
+// ctx (and its clones) now authenticate with `token` and renew it when it expires
+```
+
+The token endpoint may answer with the bare OAuth2 token or with the token in
+the usual REST envelope; both are accepted, for code exchange and renewal.
+
 ### API Key Authentication
 
 ```rust

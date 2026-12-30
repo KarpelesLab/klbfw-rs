@@ -354,6 +354,42 @@ impl Client {
         })
     }
 
+    /// Exchange an OAuth2 authorization code for a token (the
+    /// `authorization_code` grant) and install it on this client.
+    ///
+    /// On success the token is stored on the client — shared with its clones,
+    /// exactly as [`with_token`](Self::with_token) would — so the following
+    /// requests are authenticated with it and renewed automatically once it
+    /// expires. It is also returned so it can be persisted. `client_id` is
+    /// recorded in the token (the server does not echo it) to keep it
+    /// renewable. [`on_token_renewed`](Self::on_token_renewed) is not called:
+    /// this is a new token, not a renewal.
+    ///
+    /// The token endpoint may answer with the bare OAuth2 token object or with
+    /// the token under `data` in the usual REST envelope; both are accepted.
+    /// An enveloped error (for example an invalid or already used code) is
+    /// returned as [`RestError::Api`], and the token
+    /// held by the client is left unchanged.
+    ///
+    /// ```no_run
+    /// use klbfw::Client;
+    ///
+    /// let client = Client::new();
+    /// let token = client.exchange_code("my-client-id", "code-from-redirect")?;
+    /// // save token.access_token / token.refresh_token
+    /// # Ok::<(), klbfw::RestError>(())
+    /// ```
+    pub fn exchange_code(&self, client_id: &str, code: &str) -> Result<Token> {
+        let mut token = self.token_request(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", client_id),
+            ("code", code),
+        ])?;
+        token.client_id = client_id.to_string();
+        *self.token.lock().unwrap() = Some(token.clone());
+        Ok(token)
+    }
+
     /// Renew an expired token, returning the renewed token.
     fn renew_token(&self, token: &Token) -> Result<Token> {
         if !token.has_client_id() {
@@ -678,6 +714,48 @@ mod tests {
         });
         let config = Config::new("http".to_string(), addr.to_string());
         (Client::with_config(config), handle)
+    }
+
+    #[test]
+    fn test_exchange_code_bare_token() {
+        let (client, server) = mock_server(vec![BARE_TOKEN.to_string()]);
+        let client = client.with_header("X-Custom", "yes");
+        let token = client.exchange_code("cid", "the code").unwrap();
+        assert_eq!(token.access_token, "acc");
+        assert_eq!(token.client_id, "cid");
+
+        // Installed on the client (and its clones).
+        let installed = client.clone().token().unwrap();
+        assert_eq!(installed.access_token, "acc");
+        assert_eq!(installed.client_id, "cid");
+
+        let requests = server.join().unwrap();
+        let request = &requests[0];
+        assert!(request.starts_with("POST /_special/rest/OAuth2:token "));
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("content-type: application/x-www-form-urlencoded"));
+        assert!(request.contains("X-Custom: yes"));
+        assert!(!request.to_ascii_lowercase().contains("authorization:"));
+        assert!(request
+            .ends_with("grant_type=authorization_code&client_id=cid&code=the+code&noraw=true"));
+    }
+
+    #[test]
+    fn test_exchange_code_error_keeps_token() {
+        let (client, server) = mock_server(vec![
+            r#"{"result":"error","error":"Invalid code","code":400}"#.to_string(),
+        ]);
+        let client = client.with_token(Token::new(
+            "old".to_string(),
+            "oldref".to_string(),
+            "cid".to_string(),
+            3600,
+        ));
+        let err = client.exchange_code("cid", "bad").unwrap_err();
+        assert!(matches!(err, RestError::Api { ref message, .. } if message == "Invalid code"));
+        assert_eq!(client.token().unwrap().access_token, "old");
+        server.join().unwrap();
     }
 
     #[test]
