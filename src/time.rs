@@ -288,7 +288,8 @@ mod tests {
 
     #[test]
     fn test_system_time_round_trip() {
-        for (s, n) in [(1_597_242_491, 747_497_123), (-1, 500_000_000), (-5, 0)] {
+        // Multiples of 100 ns: Windows' `SystemTime` has 100 ns resolution.
+        for (s, n) in [(1_597_242_491, 747_497_100), (-1, 500_000_000), (-5, 0)] {
             let t = Time::from_unix_nanos(s, n).unwrap();
             assert_eq!(Time::try_from(SystemTime::try_from(t).unwrap()).unwrap(), t);
         }
