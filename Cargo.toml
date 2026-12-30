@@ -32,10 +32,10 @@ serde_json = "1.0"
 # token). None of these compile (or are needed) on wasm32, where the backend is
 # reached over Spot via the `spot` feature instead.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# HTTP client (pure-Rust curl). 0.1.11 is the first release whose `TempBlob`
+# HTTP client (pure-Rust curl). 0.1.11 was the first release whose `TempBlob`
 # (un-named temp storage for multipart parts) works on non-unix, non-windows
 # targets such as `fullrust`.
-rsurl = "0.1.11"
+rsurl = "0.1.25"
 # Cryptography for API key signing (Ed25519 + SHA-256)
 purecrypto = { version = "0.10", default-features = false, features = ["ec", "hash"] }
 # Standard/URL-safe base64 (purecrypto only offers standard padded base64)
