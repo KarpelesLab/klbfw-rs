@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/KarpelesLab/klbfw-rs/compare/v0.2.0...v0.2.1) - 2026-12-30
+
+### Added
+
+- *(upload)* cancel, live progress, streamed bodies, parallel parts with retry
+- *(error)* add RestError::Cancelled
+- *(token)* add Client::exchange_code for the authorization_code grant
+
+### Fixed
+
+- *(token)* read the OAuth2:token answer bare or enveloped
+
+### Other
+
+- *(time)* use a 100 ns-aligned value in the SystemTime round trip
+- *(readme)* describe upload method choice, streaming, retry and cancel
+- *(upload)* offline tests against an in-process mock server
+- *(deps)* update rsurl to 0.1.25
+
 ## [0.2.0](https://github.com/KarpelesLab/klbfw-rs/compare/v0.1.8...v0.2.0) - 2026-12-09
 
 ### Other
